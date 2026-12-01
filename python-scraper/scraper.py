@@ -73,38 +73,7 @@ class SupplierConfig:
     kind: str
     supplier_name: str
     supplier_url: str
-
-
-# Match a quoted tier across inline tags or adjacent headings. Keep the words
-# between quantity and rate explicit so coupons and delivery totals stay out.
-GALLONS = r"gal(?:lon)?s?\b\.?"
-MINIMUM = r"(?:or\s+more|and\s+(?:up|over)|minimum|\+)"
-QUANTITY = (
-    rf"(?<![\w.,])(?P<quantity>[1-9]\d*)\s*(?:{MINIMUM}\s*)?"
-    rf"{GALLONS}(?:\s*{MINIMUM})?"
-)
-PRICE = r"\$\s*(?P<price>\d+(?:\.\d{1,3})?)(?!\d|[.,]\d)"
-SEPARATOR = r"[\s:–—\-]*"
-PER_GALLON = rf"(?:/\s*(?:per\s+)?|per\s+){GALLONS}"
-
-QUANTITY_FIRST = re.compile(rf"{QUANTITY}{SEPARATOR}{PRICE}", re.I)
-PRICE_FIRST = re.compile(
-    rf"{PRICE}\s*(?:{PER_GALLON})?{SEPARATOR}for\s+"
-    rf"(?:(?:online\s+)?orders?\s+of\s+)?{QUANTITY}", re.I
-)
-# Depot lists flat delivery totals alongside its explicitly labeled unit rate.
-DEPOT_RATE = re.compile(
-    rf"{QUANTITY}{SEPARATOR}(?:\$\s*)?\*?\s*\$?\s*"
-    rf"(?P<price>\d+\.\d{{1,3}})\s*{PER_GALLON}", re.I
-)
-
-SUPPLIER_PATTERNS = {
-    "dan_bell": QUANTITY_FIRST,
-    "oil_patch_fuel": PRICE_FIRST,
-    "all_state_fuel": QUANTITY_FIRST,
-    "oil_depot": DEPOT_RATE,
-    "oil_express_fuels": PRICE_FIRST,
-}
+    pattern: str
 
 
 class OilPrice:
@@ -126,7 +95,6 @@ class OilPrice:
         self.config = config
         self.supplier_name = config.supplier_name
         self.supplier_url = config.supplier_url
-        self.pattern = SUPPLIER_PATTERNS[config.kind]
 
     def fetch_document(self):
         response = requests.get(
@@ -138,10 +106,21 @@ class OilPrice:
         return BeautifulSoup(response.text, "html.parser")
 
     def get_prices(self):
+        # Re-read the rule on each attempt so a running retry can pick up an edit.
+        config = next((c for c in read_supplier_configs() if c.kind == self.config.kind), None)
+        if config is None:
+            raise ValueError(f"Missing configuration for {self.supplier_name}")
+        try:
+            pattern = re.compile(config.pattern, re.IGNORECASE)
+        except re.error as error:
+            raise ValueError(f"Invalid pattern for {self.supplier_name}: {error}") from error
+        if not {"quantity", "price"} <= pattern.groupindex.keys():
+            raise ValueError(f"Pattern for {self.supplier_name} requires quantity and price groups")
+
         soup = self.fetch_document()
         text = (soup.body or soup).get_text(" ", strip=True)
         prices = {}
-        for match in self.pattern.finditer(text):
+        for match in pattern.finditer(text):
             quantity = int(match["quantity"])
             price = parse_price_decimal(match["price"])
             if quantity in prices and prices[quantity] != price:
@@ -165,17 +144,13 @@ def parse_price_decimal(raw_value):
     return decimal_value.quantize(PRICE_QUANTIZER, rounding=ROUND_HALF_UP)
 
 
-def load_suppliers():
+def read_supplier_configs():
     with SUPPLIER_CONFIG_PATH.open("r", encoding="utf-8") as config_file:
-        supplier_dicts = json.load(config_file)
+        return [SupplierConfig(**entry) for entry in json.load(config_file)]
 
-    suppliers = []
-    for supplier_dict in supplier_dicts:
-        config = SupplierConfig(**supplier_dict)
-        if config.kind not in SUPPLIER_PATTERNS:
-            raise ValueError(f"Unsupported supplier type: {config.kind}")
-        suppliers.append(OilPrice(config))
-    return suppliers
+
+def load_suppliers():
+    return [OilPrice(config) for config in read_supplier_configs()]
 
 
 def build_payload(prices, supplier_name, supplier_url):

@@ -1,10 +1,13 @@
 from decimal import Decimal
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from bs4 import BeautifulSoup
 
-from scraper import build_payload, load_suppliers
+from scraper import SUPPLIER_CONFIG_PATH, build_payload, load_suppliers
 
 
 class SupplierPriceTests(unittest.TestCase):
@@ -37,6 +40,21 @@ class SupplierPriceTests(unittest.TestCase):
                 self.assertEqual(result["prices"], [(q, Decimal(p)) for q, p in expected])
                 self.assertEqual([p["price"] for p in build_payload(**result)],
                                  [float(p) for q, p in expected if q == 150])
+
+    def test_running_supplier_reloads_edited_pattern(self):
+        entries = json.loads(SUPPLIER_CONFIG_PATH.read_text())
+        entry = next(item for item in entries if item["kind"] == "dan_bell")
+        doc = BeautifulSoup("150 gallons $4.74. Updated quote: 150 at 5.15", "html.parser")
+        with TemporaryDirectory() as directory:
+            config_path = Path(directory) / "suppliers.json"
+            config_path.write_text(json.dumps([entry]))
+            with patch("scraper.SUPPLIER_CONFIG_PATH", config_path):
+                supplier, = load_suppliers()
+                with patch.object(supplier, "fetch_document", return_value=doc):
+                    self.assertEqual(supplier.get_prices()["prices"], [(150, Decimal("4.74"))])
+                    entry["pattern"] = r"updated quote: (?P<quantity>\d+) at (?P<price>\d+\.\d+)"
+                    config_path.write_text(json.dumps([entry]))
+                    self.assertEqual(supplier.get_prices()["prices"], [(150, Decimal("5.15"))])
 
     def test_unrelated_or_ambiguous_quotes(self):
         for kind, html in [
