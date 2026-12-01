@@ -2,31 +2,38 @@
 
 The Python scraper runs on your server, sends each supplier’s 150-gallon rate to the Express API, and exits. The API runs continuously on the same server and stores price history in SQLite. The Next.js dashboard on Vercel reads that API.
 
-## Deploy the supplier fix to an existing server
+## Update the existing k3s scraper
 
-A scraper-only release needs one image update on your server. The database and Vercel client can keep running.
+The scraper runs as CronJob `oil-price-scraper-cronjob` in the `default` namespace. For a scraper-only change, the API and Vercel client can keep running.
 
-1. Merge the scraper changes into `main`. In GitHub **Actions → Build scraper**, wait for the run for that commit to succeed. You can also select **Run workflow** on `main`. The workflow publishes the `latest` tag to GitHub Container Registry (GHCR).
-2. On the server, find the existing scraper launcher. Check the account that normally runs Docker. If you use Compose, run `docker compose ls` to locate the project. For a scheduled container, check the existing cron entry or systemd timer.
-
-   ```sh
-   docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
-   crontab -l
-   systemctl list-timers --all
-   ```
-
-3. If the launcher uses the GHCR image below, pull the update. Record the current image ID first so you can roll back. For a private package, sign in to `ghcr.io` with a GitHub account that can read the package and a token with `read:packages`.
+1. After merging to `main`, wait for **Actions → Build scraper** to succeed for that commit. It publishes `ghcr.io/vincentqdo/oil-price-tracker/oil-tracker-scraper:latest`.
+2. On the server, confirm the Kubernetes context, image, pull policy and active scheduled Jobs.
 
    ```sh
-   SCRAPER_IMAGE=ghcr.io/vincentqdo/oil-price-tracker/oil-tracker-scraper:latest
-   docker image inspect "$SCRAPER_IMAGE" --format '{{.Id}}'
-   docker pull "$SCRAPER_IMAGE"
+   kubectl config current-context
+   kubectl -n default get cronjob oil-price-scraper-cronjob \
+     -o 'custom-columns=IMAGE:.spec.jobTemplate.spec.template.spec.containers[*].image,PULL:.spec.jobTemplate.spec.template.spec.containers[*].imagePullPolicy,ACTIVE:.status.active[*].name'
    ```
 
-   If you build locally, check out the merged commit and run `docker build -t YOUR_EXISTING_SCRAPER_TAG ./python-scraper` from the repository root. Use the tag your launcher expects. If you bind-mount `suppliers.json`, update the mounted copy from the same release. A host mount takes precedence over the copy in the new image.
+   If the template uses the GHCR `latest` tag and `Always`, each new Pod checks the registry. With `IfNotPresent`, the update script’s `sudo k3s ctr images pull` refreshes the local node’s cache. On a multi-node cluster a Job may land on another node. Use `Always` with working registry access on each eligible node, or pin the published digest in the CronJob template. If you mount `suppliers.json` through a ConfigMap or host path, update that copy with the release too.
 
-4. Run the existing job once when no scrape is active. A launcher using `docker run --rm` creates a fresh container with the pulled image. With Compose, use `docker compose pull SERVICE` and `docker compose run --rm SERVICE` with your scraper service name if it uses GHCR. If the scheduler uses `docker start` on a stopped container, recreate that container from the new image with its existing network, environment and mounts first. Restarting a container reuses its original image.
-5. Check for a `job_succeeded` event and exit code 0. Each supplier should log `store_success`. Check the latest date for each supplier in the API or on `/dashboard`. A second run on the same day can succeed while SQLite keeps the first stored price for each supplier. To roll back, use the recorded image ID in the launcher and restore its matching config.
+3. When no scrape is active, run your existing server update script once. It starts a real scrape using the CronJob’s environment, network settings and mounts. To launch it manually instead, use the following after the image is available. Previous Jobs can remain in place.
+
+   ```sh
+   JOB_NAME="oil-price-scraper-cronjob-manual-$(date +%s)"
+   kubectl -n default create job --from=cronjob/oil-price-scraper-cronjob "$JOB_NAME"
+   ```
+
+4. Use the Job name printed by the script (or the variable above) to verify the run. If the Pod is still starting, check its status and retry the logs command.
+
+   ```sh
+   kubectl -n default logs -f "job/$JOB_NAME"
+   kubectl -n default get job "$JOB_NAME"
+   kubectl -n default get pods -l "job-name=$JOB_NAME" \
+     -o 'custom-columns=NODE:.spec.nodeName,IMAGE_ID:.status.containerStatuses[*].imageID'
+   ```
+
+   Look for `store_success` for all five suppliers, `job_succeeded`, and a Job completion of `1/1`. For a pending or failed run, use `kubectl -n default describe pods -l "job-name=$JOB_NAME"` to inspect events. A second run on the same day can succeed while SQLite keeps the first stored price for each supplier.
 
 ## Set up the server manually
 
