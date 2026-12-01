@@ -73,10 +73,38 @@ class SupplierConfig:
     kind: str
     supplier_name: str
     supplier_url: str
-    pattern: str | None = None
-    class_name: str | None = None
-    tag_name: str | None = None
-    quantity: int = 150
+
+
+# Match a quoted tier across inline tags or adjacent headings. Keep the words
+# between quantity and rate explicit so coupons and delivery totals stay out.
+GALLONS = r"gal(?:lon)?s?\b\.?"
+MINIMUM = r"(?:or\s+more|and\s+(?:up|over)|minimum|\+)"
+QUANTITY = (
+    rf"(?<![\w.,])(?P<quantity>[1-9]\d*)\s*(?:{MINIMUM}\s*)?"
+    rf"{GALLONS}(?:\s*{MINIMUM})?"
+)
+PRICE = r"\$\s*(?P<price>\d+(?:\.\d{1,3})?)(?!\d|[.,]\d)"
+SEPARATOR = r"[\s:–—\-]*"
+PER_GALLON = rf"(?:/\s*(?:per\s+)?|per\s+){GALLONS}"
+
+QUANTITY_FIRST = re.compile(rf"{QUANTITY}{SEPARATOR}{PRICE}", re.I)
+PRICE_FIRST = re.compile(
+    rf"{PRICE}\s*(?:{PER_GALLON})?{SEPARATOR}for\s+"
+    rf"(?:(?:online\s+)?orders?\s+of\s+)?{QUANTITY}", re.I
+)
+# Depot lists flat delivery totals alongside its explicitly labeled unit rate.
+DEPOT_RATE = re.compile(
+    rf"{QUANTITY}{SEPARATOR}(?:\$\s*)?\*?\s*\$?\s*"
+    rf"(?P<price>\d+\.\d{{1,3}})\s*{PER_GALLON}", re.I
+)
+
+SUPPLIER_PATTERNS = {
+    "dan_bell": QUANTITY_FIRST,
+    "oil_patch_fuel": PRICE_FIRST,
+    "all_state_fuel": QUANTITY_FIRST,
+    "oil_depot": DEPOT_RATE,
+    "oil_express_fuels": PRICE_FIRST,
+}
 
 
 class OilPrice:
@@ -98,10 +126,7 @@ class OilPrice:
         self.config = config
         self.supplier_name = config.supplier_name
         self.supplier_url = config.supplier_url
-        self.pattern = re.compile(config.pattern) if config.pattern else None
-        self.class_name = config.class_name
-        self.tag_name = config.tag_name
-        self.quantity = config.quantity
+        self.pattern = SUPPLIER_PATTERNS[config.kind]
 
     def fetch_document(self):
         response = requests.get(
@@ -114,102 +139,21 @@ class OilPrice:
 
     def get_prices(self):
         soup = self.fetch_document()
-        elements = self.select_elements(soup)
-        if not elements:
-            raise ValueError(f"No candidate price elements found for {self.supplier_name}")
-
-        prices = self.extract_prices(elements)
+        text = (soup.body or soup).get_text(" ", strip=True)
+        prices = {}
+        for match in self.pattern.finditer(text):
+            quantity = int(match["quantity"])
+            price = parse_price_decimal(match["price"])
+            if quantity in prices and prices[quantity] != price:
+                raise ValueError(f"Conflicting prices for {quantity} gallons at {self.supplier_name}")
+            prices[quantity] = price
         if not prices:
             raise ValueError(f"No prices extracted for {self.supplier_name}")
-
-        deduped_prices = sorted(set(prices), key=lambda item: (item[0], item[1]))
         return {
-            "prices": deduped_prices,
+            "prices": sorted(prices.items()),
             "supplier_name": self.supplier_name,
             "supplier_url": self.supplier_url,
         }
-
-    def select_elements(self, soup):
-        if not self.class_name:
-            raise ValueError(f"class_name is not configured for {self.supplier_name}")
-        return soup.find_all(class_=self.class_name)
-
-    def extract_prices(self, elements):
-        raise NotImplementedError
-
-
-class RegexOilPrice(OilPrice):
-    def extract_prices(self, elements):
-        prices = []
-        for element in elements:
-            matches = self.extract_matches(element.get_text(" ", strip=True))
-            for quantity, price_text in matches:
-                prices.append((int(quantity), parse_price_decimal(price_text)))
-        return prices
-
-    def extract_matches(self, text):
-        raise NotImplementedError
-
-
-class DanBell(RegexOilPrice):
-    def extract_matches(self, text):
-        if self.pattern:
-            match = self.pattern.search(text)
-            return [(match.group(1), match.group(2))] if match else []
-        else:
-            return []
-
-
-class OilPatchFuel(RegexOilPrice):
-    def extract_matches(self, text):
-        if self.pattern:
-            match = self.pattern.search(text)
-            return [(match.group(2), match.group(1))] if match else []
-        else:
-            return []
-
-
-class AllStateFuel(RegexOilPrice):
-    def extract_matches(self, text):
-        if self.pattern:
-            return self.pattern.findall(text)
-        else:
-            return []
-
-
-class OilDepot(OilPrice):
-    def select_elements(self, soup):
-        if not self.class_name or not self.tag_name:
-            raise ValueError("Oil Depot config is missing tag or class selectors")
-        price_elements = soup.find_all(self.tag_name, class_=self.class_name)
-        if not price_elements:
-            return []
-        return [price_elements[-1]]
-
-    def extract_prices(self, elements):
-        return [(self.quantity, parse_price_decimal(elements[0].get_text(strip=True)))]
-
-
-class OilExpressFuels(OilPrice):
-    PRICE_PATTERN = re.compile(r"\$(\d+(?:\.\d+)?)")
-
-    def extract_prices(self, elements):
-        prices = []
-        for element in elements:
-            text = element.get_text(" ", strip=True)
-            match = self.PRICE_PATTERN.search(text)
-            if match:
-                prices.append((self.quantity, parse_price_decimal(match.group(1))))
-        return prices
-
-
-SUPPLIER_TYPES = {
-    "dan_bell": DanBell,
-    "oil_patch_fuel": OilPatchFuel,
-    "all_state_fuel": AllStateFuel,
-    "oil_depot": OilDepot,
-    "oil_express_fuels": OilExpressFuels,
-}
 
 
 def parse_price_decimal(raw_value):
@@ -228,10 +172,9 @@ def load_suppliers():
     suppliers = []
     for supplier_dict in supplier_dicts:
         config = SupplierConfig(**supplier_dict)
-        supplier_type = SUPPLIER_TYPES.get(config.kind)
-        if supplier_type is None:
+        if config.kind not in SUPPLIER_PATTERNS:
             raise ValueError(f"Unsupported supplier type: {config.kind}")
-        suppliers.append(supplier_type(config))
+        suppliers.append(OilPrice(config))
     return suppliers
 
 
